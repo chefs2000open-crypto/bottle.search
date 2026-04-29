@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ボトル管理 - La vie et kanda</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+    <style>
+        body { font-family: 'Helvetica Neue', Arial, sans-serif; background: #121212; color: #fff; padding: 0; margin: 0; padding-bottom: 30px; }
+        
+        .tabs { display: flex; background: #1a1a1a; border-bottom: 2px solid #333; position: sticky; top: 0; z-index: 100; }
+        .tab { flex: 1; text-align: center; padding: 15px 0; font-weight: bold; color: #888; cursor: pointer; transition: 0.3s; }
+        .tab.active { color: #d4af37; border-bottom: 3px solid #d4af37; background: #222; }
+
+        .controls-container { padding: 12px; background: #1a1a1a; position: sticky; top: 51px; z-index: 99; border-bottom: 1px solid #333; }
+        .search-row { display: flex; gap: 10px; margin-bottom: 10px; }
+        input[type="text"] { flex: 1; padding: 12px; border-radius: 8px; border: 1px solid #d4af37; background: #222; color: #fff; font-size: 16px; }
+        
+        button.toggle-btn { padding: 0 15px; border-radius: 8px; border: 1px solid #555; background: #333; color: #aaa; font-size: 14px; font-weight: bold; cursor: pointer; white-space: nowrap; transition: 0.2s; }
+        button.toggle-btn.active { background: #d4af37; color: #000; border-color: #d4af37; }
+
+        /* 抽出タブ専用のコントロール行 */
+        .extract-controls { display: none; gap: 10px; align-items: center; justify-content: space-between; background: #222; padding: 10px; border-radius: 8px; border: 1px solid #444; }
+        select.date-select { flex: 1; padding: 10px; border-radius: 6px; border: 1px solid #555; background: #333; color: #fff; font-size: 14px; }
+        button.pdf-btn { background: #c0392b; color: #fff; border: none; padding: 10px 15px; border-radius: 6px; font-weight: bold; cursor: pointer; white-space: nowrap; display: flex; align-items: center; gap: 5px; }
+
+        #list { display: grid; gap: 10px; padding: 12px; }
+        .card { background: #2a2a2a; padding: 15px; border-radius: 8px; border-left: 5px solid #d4af37; cursor: pointer; }
+        
+        .header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; border-bottom: 1px solid #444; padding-bottom: 8px; }
+        .neck-name { font-weight: bold; font-size: 1.2em; color: #d4af37; }
+        .location { font-size: 0.85em; background: #444; padding: 3px 8px; border-radius: 4px; }
+        
+        .info-grid { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; font-size: 0.9em; color: #eee; }
+        .label { color: #999; text-align: right; white-space: nowrap; }
+        .highlight { color: #ff9800; font-weight: bold; }
+        
+        .expanded-details { display: none; margin-top: 10px; padding-top: 10px; border-top: 1px dashed #555; font-size: 0.85em; background: #222; padding: 10px; border-radius: 6px; }
+        .card.open .expanded-details { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; }
+        .tap-hint { font-size: 0.75em; color: #666; text-align: right; margin-top: -5px; margin-bottom: 5px; }
+    </style>
+</head>
+<body>
+
+    <div class="tabs">
+        <div class="tab active" id="tab-main" onclick="switchTab('main')">通常管理</div>
+        <div class="tab" id="tab-extract" onclick="switchTab('extract')">90日カット抽出</div>
+    </div>
+
+    <div class="controls-container">
+        <div class="search-row">
+            <input type="text" id="search" placeholder="ネック、キャスト、ボトル名..." onkeyup="renderData()">
+            <button id="btn-cut-toggle" class="toggle-btn active" onclick="toggleCut()">カット: 含む</button>
+            <button id="btn-target-toggle" class="toggle-btn" style="display: none;" onclick="toggleExtractMode()">非対象: 除く</button>
+        </div>
+
+        <div id="extract-controls" class="extract-controls">
+            <select id="target-date-select" class="date-select" onchange="renderData()"></select>
+            <button class="pdf-btn" onclick="generatePDF()">PDF出力 📄</button>
+        </div>
+    </div>
+
+    <div id="list">読み込み中...</div>
+
+    <script>
+        let allData = [];
+        let currentFilteredData = []; // PDF出力用に現在の表示データを保持
+        let currentTab = 'main';
+        let showCut = true;
+        let extractMode = 'exclude';
+
+        // ▼ FirebaseのURL（ご自身のものに変更してください）
+        const DB_URL = "https://bottle-keep-b5850-default-rtdb.asia-southeast1.firebasedatabase.app/bottles.json";
+
+        // 直近の15日・末日の選択肢を生成する関数
+        function populateDateSelect() {
+            const select = document.getElementById('target-date-select');
+            let today = new Date();
+            let y = today.getFullYear();
+            let m = today.getMonth();
+            
+            // 当月から3ヶ月分の選択肢を生成
+            for (let i = 0; i < 3; i++) {
+                let d15 = new Date(y, m + i, 15);
+                let dEnd = new Date(y, m + i + 1, 0);
+                
+                select.options.add(new Option(`${y}年${m + i + 1}月15日 基準`, d15.getTime()));
+                select.options.add(new Option(`${y}年${m + i + 1}月${dEnd.getDate()}日 (末日) 基準`, dEnd.getTime()));
+            }
+        }
+
+        function parseDate(dateStr) {
+            if (!dateStr) return new Date(0);
+            let str = String(dateStr).trim();
+            if (str.match(/^[RrｒＲ][0-9]+/)) {
+                let parts = str.substring(1).split(/[\.\/\-]/);
+                let year = parseInt(parts[0]) + 2018;
+                let month = parseInt(parts[1] || 1) - 1;
+                let day = parseInt(parts[2] || 1);
+                return new Date(year, month, day);
+            }
+            return new Date(str);
+        }
+
+        async function loadData() {
+            populateDateSelect(); // 日付ドロップダウンを準備
+            try {
+                const res = await fetch(DB_URL);
+                const rawData = await res.json() || [];
+                
+                allData = rawData.sort((a, b) => {
+                    return parseDate(b.visit_date).getTime() - parseDate(a.visit_date).getTime();
+                });
+                renderData();
+            } catch (e) {
+                document.getElementById('list').innerHTML = "読み込みエラーが発生しました。";
+            }
+        }
+
+        function renderData() {
+            const query = document.getElementById('search').value.toLowerCase();
+            const list = document.getElementById('list');
+            let filtered = allData;
+
+            if (query) {
+                filtered = filtered.filter(item => 
+                    (item.neck && String(item.neck).toLowerCase().includes(query)) || 
+                    (item.bottle && String(item.bottle).toLowerCase().includes(query)) ||
+                    (item.cast && String(item.cast).toLowerCase().includes(query)) ||
+                    (item.inside_cast && String(item.inside_cast).toLowerCase().includes(query))
+                );
+            }
+
+            if (currentTab === 'main') {
+                if (!showCut) {
+                    filtered = filtered.filter(item => String(item.remaining) !== "カット");
+                }
+            } else if (currentTab === 'extract') {
+                // 選択された基準日を取得
+                const targetMs = parseInt(document.getElementById('target-date-select').value);
+                const ninetyDaysMs = 90 * 24 * 60 * 60 * 1000;
+
+                filtered = filtered.filter(item => {
+                    if (String(item.remaining) === "カット") return false;
+
+                    let vDate = parseDate(item.visit_date);
+                    if (vDate.getTime() === 0) return false;
+                    let diff = targetMs - vDate.getTime();
+                    if (diff <= ninetyDaysMs) return false;
+
+                    let isHiTaisho = (item.cut_exclude && String(item.cut_exclude).trim() !== "");
+                    if (extractMode === 'exclude' && isHiTaisho) return false;
+                    if (extractMode === 'only' && !isHiTaisho) return false;
+
+                    return true;
+                });
+            }
+
+            currentFilteredData = filtered; // PDF用に保存
+
+            list.innerHTML = filtered.map(item => {
+                let hasDetails = (item.customer && String(item.customer).trim() !== "") || 
+                                 (item.receipt && String(item.receipt).trim() !== "");
+                
+                let detailHtml = "";
+                if (hasDetails) {
+                    detailHtml = `
+                        <div class="expanded-details">
+                            ${item.customer ? `<span class="label">お客様:</span> <span>${item.customer}</span>` : ''}
+                            ${item.receipt ? `<span class="label">領収書:</span> <span>${item.receipt}</span>` : ''}
+                            ${item.cut_exclude ? `<span class="label">非対象:</span> <span style="color:#f44336;">${item.cut_exclude}</span>` : ''}
+                        </div>
+                    `;
+                }
+
+                return `
+                <div class="card" onclick="this.classList.toggle('open')">
+                    ${hasDetails ? `<div class="tap-hint">タップで詳細を表示 ▼</div>` : ''}
+                    <div class="header">
+                        <span class="neck-name">${item.neck || '名称未設定'}</span>
+                        <span class="location">${item.location || ''}</span>
+                    </div>
+                    <div class="info-grid">
+                        <span class="label">ボトル:</span> <span>${item.bottle || ''}</span>
+                        <span class="label">残量:</span> <span class="highlight">${item.remaining || ''}</span>
+                        <span class="label">指名:</span> <span>${item.cast || ''} ${item.inside_cast ? ' / '+item.inside_cast : ''}</span>
+                        <span class="label">来店日:</span> <span>${item.visit_date || ''}</span>
+                    </div>
+                    ${detailHtml}
+                </div>
+                `;
+            }).join('');
+            
+            if (filtered.length === 0) {
+                list.innerHTML = "<div style='text-align:center; color:#888; padding:20px;'>該当するボトルがありません</div>";
+            }
+        }
+
+        function switchTab(tab) {
+            currentTab = tab;
+            document.getElementById('tab-main').classList.toggle('active', tab === 'main');
+            document.getElementById('tab-extract').classList.toggle('active', tab === 'extract');
+            
+            if (tab === 'main') {
+                document.getElementById('btn-cut-toggle').style.display = 'block';
+                document.getElementById('btn-target-toggle').style.display = 'none';
+                document.getElementById('extract-controls').style.display = 'none';
+            } else {
+                document.getElementById('btn-cut-toggle').style.display = 'none';
+                document.getElementById('btn-target-toggle').style.display = 'block';
+                document.getElementById('extract-controls').style.display = 'flex';
+            }
+            renderData();
+        }
+
+        function toggleCut() {
+            showCut = !showCut;
+            const btn = document.getElementById('btn-cut-toggle');
+            btn.innerText = showCut ? "カット: 含む" : "カット: 除く";
+            btn.classList.toggle('active', showCut);
+            renderData();
+        }
+
+        function toggleExtractMode() {
+            extractMode = (extractMode === 'exclude') ? 'only' : 'exclude';
+            const btn = document.getElementById('btn-target-toggle');
+            btn.innerText = (extractMode === 'exclude') ? "非対象: 除く" : "非対象: のみ";
+            btn.classList.toggle('active', extractMode === 'only');
+            renderData();
+        }
+
+        // ▼ PDF生成機能（スマホの白黒印刷用に最適化したレイアウト）
+        function generatePDF() {
+            const select = document.getElementById('target-date-select');
+            const targetLabel = select.options[select.selectedIndex].text;
+            const now = new Date();
+            const dateStr = `${now.getFullYear()}/${now.getMonth()+1}/${now.getDate()}`;
+
+            // PDF用の白背景・黒文字のHTMLを作成
+            let htmlString = `
+                <div style="padding: 20px; font-family: sans-serif; color: #000; background: #fff;">
+                    <h2 style="text-align: center; border-bottom: 2px solid #000; padding-bottom: 10px; margin-bottom: 20px;">
+                        90日カット対象リスト<br>
+                        <span style="font-size: 14px; font-weight: normal;">(${targetLabel} / 出力日: ${dateStr})</span>
+                    </h2>
+                    <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+                        <thead>
+                            <tr>
+                                <th style="border: 1px solid #000; padding: 8px; background: #eee;">ネック</th>
+                                <th style="border: 1px solid #000; padding: 8px; background: #eee;">キャスト</th>
+                                <th style="border: 1px solid #000; padding: 8px; background: #eee;">ボトル</th>
+                                <th style="border: 1px solid #000; padding: 8px; background: #eee;">最終来店</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+            `;
+
+            if(currentFilteredData.length === 0){
+                htmlString += `<tr><td colspan="4" style="text-align:center; padding:20px; border: 1px solid #000;">対象ボトルはありません</td></tr>`;
+            } else {
+                currentFilteredData.forEach(item => {
+                    htmlString += `
+                        <tr>
+                            <td style="border: 1px solid #000; padding: 8px;"><b>${item.neck || ''}</b></td>
+                            <td style="border: 1px solid #000; padding: 8px;">${item.cast || ''}</td>
+                            <td style="border: 1px solid #000; padding: 8px;">${item.bottle || ''}</td>
+                            <td style="border: 1px solid #000; padding: 8px;">${item.visit_date || ''}</td>
+                        </tr>
+                    `;
+                });
+            }
+
+            htmlString += `</tbody></table></div>`;
+
+            // 一時的に画面外に配置してPDF化
+            let tempDiv = document.createElement('div');
+            tempDiv.innerHTML = htmlString;
+            document.body.appendChild(tempDiv);
+
+            let opt = {
+                margin:       10,
+                filename:     'cut_list.pdf',
+                image:        { type: 'jpeg', quality: 0.98 },
+                html2canvas:  { scale: 2 },
+                jsPDF:        { unit: 'mm', format: 'a4', orientation: 'portrait' }
+            };
+
+            html2pdf().set(opt).from(tempDiv).save().then(() => {
+                document.body.removeChild(tempDiv); // 終わったら消す
+            });
+        }
+
+        loadData();
+    </script>
+</body>
+</html>
